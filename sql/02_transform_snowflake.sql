@@ -1,0 +1,106 @@
+-- Snowflake transformation examples.
+-- Assumes RAW_MEMBER.RAW_RECORD has keys matching the source header.
+-- Convert the YYYYMMDD / DDMMYYYY strings only after confirming source date contracts.
+
+-- 1. Parse raw records into typed staging. TRY_TO_DATE avoids aborting a whole batch;
+--    rows with null mandatory parsed values should be written to quarantine.
+INSERT INTO SKYPOINTS.ETL.STG_MEMBER (
+    MEMBER_NAME, MEMBER_ID, ENROLLMENT_DATE, LAST_FLIGHT_DATE, TIER_CODE,
+    AGENT_NAME, STATE, COUNTRY, DOB, IS_ACTIVE, AGE, STALE_MEMBER,
+    SOURCE_FILE_DATE, SOURCE_RECORD_NUMBER, SOURCE_FILE, LOAD_BATCH_ID
+)
+WITH parsed AS (
+    SELECT
+        RAW_RECORD:Member_Name::VARCHAR AS MEMBER_NAME,
+        RAW_RECORD:Member_Id::VARCHAR AS MEMBER_ID,
+        TRY_TO_DATE(RAW_RECORD:Enrollment_Date::VARCHAR, 'YYYYMMDD') AS ENROLLMENT_DATE,
+        TRY_TO_DATE(RAW_RECORD:Last_Flight_Date::VARCHAR, 'YYYYMMDD') AS LAST_FLIGHT_DATE,
+        RAW_RECORD:Tier_Code::VARCHAR AS TIER_CODE,
+        RAW_RECORD:Agent_Name::VARCHAR AS AGENT_NAME,
+        RAW_RECORD:State::VARCHAR AS STATE,
+        UPPER(TRIM(RAW_RECORD:Country::VARCHAR)) AS COUNTRY,
+        TRY_TO_DATE(RAW_RECORD:DOB::VARCHAR, 'DDMMYYYY') AS DOB,
+        UPPER(RAW_RECORD:Is_Active::VARCHAR) AS IS_ACTIVE,
+        SOURCE_FILE_DATE, SOURCE_LINE_NUMBER AS SOURCE_RECORD_NUMBER,
+        SOURCE_FILE, LOAD_BATCH_ID
+    FROM SKYPOINTS.ETL.RAW_MEMBER
+    WHERE RAW_RECORD:record_type::VARCHAR = 'D'
+), derived AS (
+    SELECT *,
+        IFF(DOB IS NULL, NULL,
+            DATEDIFF(year, DOB, CURRENT_DATE())
+            - IFF(DATEADD(year, DATEDIFF(year, DOB, CURRENT_DATE()), DOB) > CURRENT_DATE(), 1, 0)
+        ) AS AGE,
+        IFF(LAST_FLIGHT_DATE IS NULL, FALSE,
+            DATEDIFF(day, LAST_FLIGHT_DATE, CURRENT_DATE()) > 90
+        ) AS STALE_MEMBER
+    FROM parsed
+)
+SELECT MEMBER_NAME, MEMBER_ID, ENROLLMENT_DATE, LAST_FLIGHT_DATE, TIER_CODE,
+       AGENT_NAME, STATE, COUNTRY, DOB, IS_ACTIVE, AGE, STALE_MEMBER,
+       SOURCE_FILE_DATE, SOURCE_RECORD_NUMBER, SOURCE_FILE, LOAD_BATCH_ID
+FROM derived
+WHERE MEMBER_NAME IS NOT NULL AND MEMBER_ID IS NOT NULL AND ENROLLMENT_DATE IS NOT NULL;
+
+-- 2. Latest valid record per member. Prefer source_updated_at; file date + source sequence
+--    is only a fallback until the source provides a true event timestamp.
+CREATE OR REPLACE TEMP TABLE LATEST_MEMBER AS
+SELECT *
+FROM SKYPOINTS.ETL.STG_MEMBER
+QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY MEMBER_ID
+    ORDER BY SOURCE_UPDATED_AT DESC NULLS LAST,
+             SOURCE_FILE_DATE DESC NULLS LAST,
+             SOURCE_RECORD_NUMBER DESC NULLS LAST,
+             INGESTED_AT DESC
+) = 1;
+
+-- 3. Country routing: synchronize each target with the latest snapshot.
+--    In production, run these statements in a controlled transaction / batch orchestration.
+MERGE INTO SKYPOINTS.ETL.TABLE_INDIA T
+USING (SELECT * FROM LATEST_MEMBER WHERE COUNTRY IN ('IND', 'INDIA')) S
+ON T.MEMBER_ID = S.MEMBER_ID
+WHEN MATCHED THEN UPDATE SET
+    T.MEMBER_NAME=S.MEMBER_NAME, T.ENROLLMENT_DATE=S.ENROLLMENT_DATE,
+    T.LAST_FLIGHT_DATE=S.LAST_FLIGHT_DATE, T.TIER_CODE=S.TIER_CODE,
+    T.AGENT_NAME=S.AGENT_NAME, T.STATE=S.STATE, T.COUNTRY=S.COUNTRY,
+    T.DOB=S.DOB, T.IS_ACTIVE=S.IS_ACTIVE, T.AGE=S.AGE,
+    T.STALE_MEMBER=S.STALE_MEMBER, T.SOURCE_FILE=S.SOURCE_FILE
+WHEN NOT MATCHED THEN INSERT (
+    MEMBER_NAME,MEMBER_ID,ENROLLMENT_DATE,LAST_FLIGHT_DATE,TIER_CODE,AGENT_NAME,
+    STATE,COUNTRY,DOB,IS_ACTIVE,AGE,STALE_MEMBER,SOURCE_FILE
+) VALUES (
+    S.MEMBER_NAME,S.MEMBER_ID,S.ENROLLMENT_DATE,S.LAST_FLIGHT_DATE,S.TIER_CODE,
+    S.AGENT_NAME,S.STATE,S.COUNTRY,S.DOB,S.IS_ACTIVE,S.AGE,S.STALE_MEMBER,S.SOURCE_FILE
+);
+
+-- IMPORTANT: remove/expire members that have moved out of this country.
+DELETE FROM SKYPOINTS.ETL.TABLE_INDIA T
+WHERE NOT EXISTS (SELECT 1 FROM LATEST_MEMBER S
+                  WHERE S.MEMBER_ID=T.MEMBER_ID AND S.COUNTRY IN ('IND','INDIA'));
+
+-- Repeat the MERGE + anti-join DELETE pattern for USA, AUSTRALIA, CANADA and PHILIPPINES.
+-- A single partitioned member table is usually preferable unless physical country tables
+-- are mandated for compliance, access isolation or application integration.
+
+-- 4. Flatten redemption JSON: one row per element of redemptions array.
+INSERT INTO SKYPOINTS.ETL.FCT_REDEMPTION
+    (TXN_ID, MEMBER_ID, FEED_DATE, TXN_DATE, PARTNER, MILES_REDEEMED, STATUS, SOURCE_FILE)
+SELECT
+    R.VALUE:txn_id::VARCHAR,
+    P.RAW_PAYLOAD:member_id::VARCHAR,
+    TRY_TO_DATE(P.RAW_PAYLOAD:feed_date::VARCHAR, 'YYYYMMDD'),
+    TRY_TO_DATE(R.VALUE:txn_date::VARCHAR, 'YYYYMMDD'),
+    R.VALUE:partner::VARCHAR,
+    R.VALUE:miles_redeemed::NUMBER(18,0),
+    R.VALUE:status::VARCHAR,
+    P.SOURCE_FILE
+FROM SKYPOINTS.ETL.RAW_REDEMPTION P,
+LATERAL FLATTEN(INPUT => P.RAW_PAYLOAD:redemptions) R
+WHERE R.VALUE:txn_id IS NOT NULL;
+
+-- 5. Profile join for current member attributes:
+-- SELECT F.*, M.MEMBER_NAME, M.COUNTRY, M.TIER_CODE
+-- FROM SKYPOINTS.ETL.FCT_REDEMPTION F
+-- JOIN LATEST_MEMBER M ON M.MEMBER_ID = F.MEMBER_ID;
+-- For historical attribution use a member-history dimension with effective dates.

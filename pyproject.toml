@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skypoints-data-engineering-assessment"
+version = "1.0.0"
+requires-python = ">=3.10"
+dependencies = ["openpyxl>=3.1,<4.0"]
+
+[project.scripts]
+skypoints-etl = "skypoints.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
